@@ -1,0 +1,7 @@
+﻿.dart_tool/
+.packages
+build/
+.deploy_secrets.json
+.good_xai
+*.iml
+.idea/
