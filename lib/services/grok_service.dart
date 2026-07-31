@@ -13,14 +13,16 @@ class GrokService {
     http.Client? client,
     String? baseUrl,
     this.model = 'grok-4.5',
-  })  : baseUrl = baseUrl ?? ApiConfig.xaiBaseUrl,
+  })  : _baseUrlOverride = baseUrl,
         _client = client ?? http.Client();
 
   final http.Client _client;
-  final String baseUrl;
+  final String? _baseUrlOverride;
   String model;
 
-  static const _defaultTimeout = Duration(seconds: 90);
+  String get baseUrl => _baseUrlOverride ?? ApiConfig.xaiBaseUrl;
+
+  static const _defaultTimeout = Duration(seconds: 28);
 
   bool get isConfigured => false; // key checked per-call
 
@@ -32,9 +34,14 @@ class GrokService {
     double temperature = 0.7,
     int? maxTokens,
   }) async {
-    final key = apiKey.trim();
-    if (key.isEmpty) {
-      return GrokResult.fail('API key is empty');
+    var key = apiKey.trim();
+    // Hosted product token — Netlify care-proxy replaces with server XAI_API_KEY.
+    if (key.isEmpty || key.toUpperCase() == 'HOSTED') {
+      if (ApiConfig.isHostedProduct || ApiConfig.usesProxy) {
+        key = ApiConfig.hostedBearer;
+      } else {
+        return GrokResult.fail('API key is empty');
+      }
     }
 
     final uri = Uri.parse('$baseUrl/chat/completions');
@@ -53,6 +60,7 @@ class GrokService {
             headers: {
               'Content-Type': 'application/json',
               'Authorization': 'Bearer $key',
+              'X-Care-Mode': 'hosted',
             },
             body: jsonEncode(body),
           )

@@ -454,8 +454,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     return _card(
       title: _isRu ? 'Всё готово' : 'You are ready',
       body: _isRu
-          ? 'Большая красная кнопка — SOS. Есть чат, голос, задачи, документы и демо-карта.'
-          : 'Big red button is SOS. Chat, voice, tasks, documents and a demo card are ready.',
+          ? 'Большая красная кнопка — SOS. Голос, напоминания, лекарства и код семьи. Готово.'
+          : 'Big red button is SOS. Voice, reminders, meds, and family code. You are ready.',
       child: Column(
         children: [
           const Icon(Icons.favorite_rounded, size: 72, color: Color(0xFFE53935)),

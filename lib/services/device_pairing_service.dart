@@ -156,6 +156,11 @@ class DevicePairingService {
     await _saveDevices(list);
   }
 
+  /// Replace device list from cloud merge.
+  Future<void> replaceDevices(List<PairedDevice> list) async {
+    await _saveDevices(list);
+  }
+
   Future<void> _touchLocal() async {
     if (!isLinked) return;
     final list = devices;

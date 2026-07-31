@@ -29,11 +29,12 @@ class AppStrings {
     }
   }
 
-  String get appName => 'CareAgent';
+  /// Consumer brand (sales). Package id stays com.careagent.app.
+  String get appName => _t('Near', es: 'Cerca', ru: 'Рядом');
   String get appSubtitle => _t(
-        'Caring assistant',
-        es: 'Asistente de cuidado',
-        ru: 'Заботливый',
+        'Family care · SOS · reminders',
+        es: 'Cuidado familiar · SOS · recordatorios',
+        ru: 'Забота о близких · SOS · напоминания',
       );
 
   String get sos => 'SOS';
@@ -53,14 +54,14 @@ class AppStrings {
         ru: 'Слушаю… говорите',
       );
   String get agentActive => _t(
-        'Here with you · Grok + memory',
-        es: 'Con usted · Grok + memoria',
-        ru: 'Рядом с вами · Grok + память',
+        'Here with you · voice + memory',
+        es: 'Con usted · voz + memoria',
+        ru: 'С вами · голос + память',
       );
   String get agentOffline => _t(
-        'Offline · set 🔑 Grok / ElevenLabs',
-        es: 'Sin conexión · configure 🔑 Grok / ElevenLabs',
-        ru: 'Офлайн · настройте 🔑 Grok / ElevenLabs',
+        'No internet · reminders & SOS still work',
+        es: 'Sin internet · recordatorios y SOS siguen',
+        ru: 'Нет сети · напоминания и SOS работают',
       );
   String get micOff => _t(
         'Microphone off',
@@ -148,8 +149,8 @@ class AppStrings {
         ru: 'Демо (без облачного аккаунта)',
       );
   String get usMarketHint => _t(
-        'Built for US households: English & Spanish first, multi-device family care, smart home ready.',
-        es: 'Para hogares en EE. UU.: inglés y español, varios dispositivos, hogar inteligente.',
-        ru: 'Для США: EN/ES, несколько устройств, умный дом.',
+        'For families: senior voice help, SOS to loved ones, medicine reminders.',
+        es: 'Para familias: voz, SOS a seres queridos, recordatorios de medicinas.',
+        ru: 'Для семьи: голос, SOS близким, напоминания о лекарствах.',
       );
 }

@@ -1,7 +1,7 @@
 name: careagent
-description: "CareAgent (Заботливый) — голосовой ИИ-агент с кнопкой SOS."
+description: CareAgent voice care assistant with SOS and reliable reminders.
 publish_to: "none"
-version: 1.0.0+1
+version: 1.9.0+22
 
 environment:
   sdk: ^3.12.2
@@ -25,6 +25,10 @@ dependencies:
   audioplayers: ^6.8.1
   url_launcher: ^6.3.2
   geolocator: ^14.0.3
+  # OS-level reminders (screen off / app background)
+  flutter_local_notifications: ^19.4.0
+  timezone: ^0.10.1
+  flutter_timezone: ^4.1.1
 
 dev_dependencies:
   flutter_test:

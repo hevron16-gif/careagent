@@ -1,69 +1,60 @@
 # CareAgent — Android (US market)
 
-## What is ready in the app
+## Ready product APK
+
+| Item | Value |
+|------|--------|
+| **Package** | `com.careagent.app` |
+| **minSdk** | 26 (Android 8.0+) |
+| **Release APK** | `CareAgent-v1.0.0.apk` (~85 MB) |
+| **Site download** | https://avtodiagnostika-ai.netlify.app/downloads/CareAgent-v1.0.0.apk |
+| **GitHub release** | https://github.com/hevron16-gif/careagent/releases/tag/v1.0.0 |
+
+### Install on phone
+
+1. Download the APK on the device (Chrome / Files).
+2. Allow install from unknown sources for that app/browser.
+3. Open the APK → Install.
+4. Launch **CareAgent** → tap 🔑 and paste **xAI** + **ElevenLabs** API keys (stored on device).
+
+On Android, Grok and ElevenLabs call **HTTPS APIs directly** (no web CORS proxy).
+
+## Features in this build
 
 | Feature | Status |
 |---------|--------|
-| **Languages** | English (US), Español (US), Русский — onboarding + EN/ES/RU toggle |
-| **Multi-device household** | Household code, roles (senior / caregiver / tablet), linked device list |
-| **Smart home** | Demo devices (lights, thermostat °F, lock, plug) + provider chips for Google Home, Alexa, SmartThings, Home Assistant (OAuth next) |
-| **Voice smart-home** | e.g. “turn on living room lamp”, “set thermostat 72”, “lock door” |
-| **Android package** | `com.careagent.app`, minSdk 26, permissions for mic/network/BLE/location/notifications |
+| **Languages** | English (US), Español (US), Русский |
+| **Multi-device household** | Household code, roles, linked devices |
+| **Smart home** | Demo devices (°F thermostat) + provider chips |
+| **Voice smart-home** | e.g. “turn on living room lamp”, “set thermostat 72” |
+| **SOS / meds / reminders** | In-app |
 
-## Build APK (requires Android SDK)
+## Rebuild from source
 
-This machine currently has **no Android SDK** (`flutter doctor` → Android toolchain missing).
-
-1. Install [Android Studio](https://developer.android.com/studio)
-2. SDK Platform 34+, build-tools, accept licenses
-3. Then:
+Requires JDK 17 + Android SDK (platforms 34+, build-tools, NDK matching Flutter).
 
 ```powershell
 cd C:\Users\User\Desktop\create\careagent
-flutter config --android-sdk "C:\Users\User\AppData\Local\Android\Sdk"
+$env:JAVA_HOME = "C:\Android\jdk\jdk-17.0.19+10"
+$env:ANDROID_SDK_ROOT = "C:\Android\Sdk"
+$env:Path = "$env:JAVA_HOME\bin;$env:ANDROID_SDK_ROOT\platform-tools;C:\Users\User\flutter\bin;" + $env:Path
+flutter config --android-sdk $env:ANDROID_SDK_ROOT
 flutter pub get
+flutter build apk --release
+```
+
+Output: `build\app\outputs\flutter-apk\app-release.apk`
+
+Optional compile-time keys (otherwise enter in-app):
+
+```powershell
 flutter build apk --release `
   --dart-define=XAI_API_KEY=xai-... `
   --dart-define=ELEVENLABS_API_KEY=sk_...
 ```
 
-APK: `build\app\outputs\flutter-apk\app-release.apk`
+### Notes
 
-### Debug on USB device
-
-```powershell
-flutter devices
-flutter run -d <deviceId> --dart-define=XAI_API_KEY=... --dart-define=ELEVENLABS_API_KEY=...
-```
-
-**Note:** On Android, Grok and ElevenLabs call **HTTPS APIs directly** (no Chrome CORS proxy). Proxy `8787` is only for web/Chrome.
-
-## Multi-device model
-
-1. Open **Devices** (phone icon in app bar)
-2. Device A: **Create household code** → share 6-char code
-3. Device B: enter code → **Connect**
-4. Roles:
-   - **Senior** — primary user
-   - **Caregiver** — family dashboard
-   - **Home tablet** — fixed display
-
-Local storage is Hive. Cloud sync (Firebase / your backend) can replace `DevicePairingService` without changing the UI.
-
-## Smart home (US)
-
-1. Open **Smart home** (house icon)
-2. Demo mode works offline (Nest-style thermostat in °F, locks, lights)
-3. Enable provider chips for real ecosystems; OAuth wiring is the next implementation step:
-   - Google Home Graph
-   - Alexa Account Linking
-   - SmartThings REST
-   - Home Assistant long-lived token
-
-## Product roadmap (recommended next)
-
-1. Firebase Auth + Firestore household sync
-2. FCM push for caregiver alerts / SOS
-3. Google Home / Alexa production OAuth
-4. Play Store listing (EN + ES)
-5. Accessibility: large text, TalkBack, high contrast
+- Release is currently signed with the **debug keystore** (sideload OK). Use a real keystore before Play Store.
+- R8 minify is **off** because optional ML Kit language packs break shrink; see `android/app/proguard-rules.pro`.
+- If Windows says plugins need symlink support: enable **Developer Mode** (`start ms-settings:developers`).

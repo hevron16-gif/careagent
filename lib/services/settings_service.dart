@@ -23,6 +23,14 @@ class SettingsService {
     await _box.put('onboardingDone', value);
   }
 
+  /// Family code create/join shown once after onboarding (kids setup).
+  bool get familySetupDone =>
+      _box.get('familySetupDone', defaultValue: false) as bool;
+
+  Future<void> setFamilySetupDone(bool value) async {
+    await _box.put('familySetupDone', value);
+  }
+
   /// 'en' | 'es' | 'ru' — US-first default English.
   String get languageCode {
     final raw = (_box.get('languageCode', defaultValue: 'en') as String)
@@ -70,15 +78,62 @@ class SettingsService {
     await _box.put('xaiApiKey', key.trim());
   }
 
-  /// Effective key: dart-define first, then stored.
+  /// Effective key: dart-define → user key → HOSTED (server-side proxy).
   String get apiKey {
     if (compileTimeApiKey.trim().isNotEmpty) {
       return compileTimeApiKey.trim();
     }
-    return storedApiKey;
+    if (storedApiKey.isNotEmpty) return storedApiKey;
+    // Sellable product: backend injects the real xAI key.
+    if (useHostedBackend) return 'HOSTED';
+    return '';
   }
 
   bool get hasApiKey => apiKey.isNotEmpty;
+
+  /// Product uses Netlify proxy with server keys (no user paste required).
+  bool get useHostedBackend {
+    final raw = (_box.get('useHostedBackend', defaultValue: true) as bool);
+    return raw;
+  }
+
+  Future<void> setUseHostedBackend(bool value) async {
+    await _box.put('useHostedBackend', value);
+  }
+
+  /// senior | caregiver — drives simplified UI.
+  String get appRole {
+    final r = (_box.get('appRole', defaultValue: 'senior') as String)
+        .trim()
+        .toLowerCase();
+    return (r == 'caregiver') ? 'caregiver' : 'senior';
+  }
+
+  Future<void> setAppRole(String role) async {
+    final r = role.trim().toLowerCase();
+    await _box.put('appRole', r == 'caregiver' ? 'caregiver' : 'senior');
+  }
+
+  /// free | family_trial | family — commercial shell.
+  String get subscriptionPlan {
+    final p = (_box.get('subscriptionPlan', defaultValue: 'family_trial')
+            as String)
+        .trim()
+        .toLowerCase();
+    if (p == 'free' || p == 'family') return p;
+    return 'family_trial';
+  }
+
+  Future<void> setSubscriptionPlan(String plan) async {
+    final p = plan.trim().toLowerCase();
+    await _box.put(
+      'subscriptionPlan',
+      (p == 'free' || p == 'family') ? p : 'family_trial',
+    );
+  }
+
+  bool get isPremiumFamily =>
+      subscriptionPlan == 'family' || subscriptionPlan == 'family_trial';
 
   /// Grok model id (default grok-4.5).
   String get grokModel =>
@@ -87,6 +142,34 @@ class SettingsService {
   Future<void> setGrokModel(String model) async {
     final m = model.trim();
     await _box.put('grokModel', m.isEmpty ? 'grok-4.5' : m);
+  }
+
+  // ——— TTS engine: offline (device, free) | elevenlabs (cloud, paid) ———
+
+  /// Default offline so users are not billed / blocked by ElevenLabs balance.
+  String get ttsEngine {
+    final raw =
+        (_box.get('ttsEngine', defaultValue: 'offline') as String)
+            .trim()
+            .toLowerCase();
+    if (raw == 'elevenlabs' || raw == 'online' || raw == 'cloud') {
+      return 'elevenlabs';
+    }
+    return 'offline';
+  }
+
+  bool get useOfflineTts => ttsEngine == 'offline';
+  bool get useElevenLabsTts =>
+      ttsEngine == 'elevenlabs' && hasElevenLabsKey;
+
+  Future<void> setTtsEngine(String engine) async {
+    final e = engine.trim().toLowerCase();
+    await _box.put(
+      'ttsEngine',
+      (e == 'elevenlabs' || e == 'online' || e == 'cloud')
+          ? 'elevenlabs'
+          : 'offline',
+    );
   }
 
   // ——— ElevenLabs TTS ———
@@ -167,8 +250,9 @@ class SettingsService {
         await setElevenVoiceRu('ErXwobaYiN019PkySvjV');
         break;
       case 'rachel':
+        // Same voice both locales — avoids mid-chat voice flip.
         await setElevenVoiceEn('21m00Tcm4TlvDq8ikWAM');
-        await setElevenVoiceRu(defaultCareVoiceRu);
+        await setElevenVoiceRu('21m00Tcm4TlvDq8ikWAM');
         break;
       default:
         await setElevenVoiceEn(defaultCareVoiceRu);
@@ -179,4 +263,24 @@ class SettingsService {
 
   String voiceIdForLocale({required bool isRu}) =>
       isRu ? elevenVoiceRu : elevenVoiceEn;
+
+  /// Single voice for all speech so the app never "flips" paid voice mid-session.
+  /// Care / default → always Care RU library voice.
+  String get primaryElevenVoiceId {
+    final p = elevenVoicePreset;
+    switch (p) {
+      case 'adam':
+        return elevenVoiceEn.isNotEmpty ? elevenVoiceEn : 'pNInz6obpgDQGcFmaJgB';
+      case 'bella':
+        return elevenVoiceEn.isNotEmpty ? elevenVoiceEn : 'EXAVITQu4vr4xnSDxMaL';
+      case 'antoni':
+        return elevenVoiceEn.isNotEmpty ? elevenVoiceEn : 'ErXwobaYiN019PkySvjV';
+      case 'rachel':
+        // Use one voice only (Rachel) even for Russian text — multilingual model.
+        return elevenVoiceEn.isNotEmpty ? elevenVoiceEn : '21m00Tcm4TlvDq8ikWAM';
+      case 'care':
+      default:
+        return elevenVoiceRu.isNotEmpty ? elevenVoiceRu : defaultCareVoiceRu;
+    }
+  }
 }

@@ -1,23 +1,26 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
 
 import 'api_config.dart';
 import 'web_mp3.dart';
 
-/// ElevenLabs Text-to-Speech (single player — no stacked playback).
+/// ElevenLabs Text-to-Speech with robust Android playback.
 class ElevenLabsService {
   ElevenLabsService({http.Client? client, AudioPlayer? player})
       : _client = client ?? http.Client(),
         _player = player ?? AudioPlayer();
 
   final http.Client _client;
-  final AudioPlayer _player;
+  AudioPlayer _player;
   int _playToken = 0;
+  bool _globalCtxSet = false;
 
   static String get baseUrl => ApiConfig.elevenBaseUrl;
   static const modelId = 'eleven_multilingual_v2';
@@ -26,41 +29,87 @@ class ElevenLabsService {
   static const voiceAdam = 'pNInz6obpgDQGcFmaJgB';
   static const voiceBella = 'EXAVITQu4vr4xnSDxMaL';
   static const voiceAntoni = 'ErXwobaYiN019PkySvjV';
-  /// Primary calm Russian care voice (elderly-friendly). Paid library voice.
   static const voiceCareRu = 'YjESejviApN7SHrbfnA2';
 
-  /// Last voice id that produced audio (for UI diagnostics).
   String? lastUsedVoiceId;
-
-  /// True when we fell back from requested care/library voice to premade.
   bool lastUsedFallback = false;
-
-  /// Last HTTP-ish reason when primary voice failed (e.g. paid_plan_required).
   String? lastPrimaryError;
+  String? lastPlayError;
+
+  Future<void> _ensureAudioContext() async {
+    if (kIsWeb) return;
+    final ctx = AudioContext(
+      iOS: AudioContextIOS(
+        category: AVAudioSessionCategory.playback,
+        options: const {
+          AVAudioSessionOptions.duckOthers,
+          AVAudioSessionOptions.defaultToSpeaker,
+        },
+      ),
+      // MEDIA + speaker — after STT, "speech/accessibility" often stays silent.
+      android: const AudioContextAndroid(
+        isSpeakerphoneOn: true,
+        stayAwake: true,
+        contentType: AndroidContentType.music,
+        usageType: AndroidUsageType.media,
+        audioFocus: AndroidAudioFocus.gain,
+      ),
+    );
+    try {
+      if (!_globalCtxSet) {
+        await AudioPlayer.global.setAudioContext(ctx);
+        _globalCtxSet = true;
+      }
+    } catch (_) {}
+    try {
+      await _player.setAudioContext(ctx);
+      await _player.setReleaseMode(ReleaseMode.stop);
+      await _player.setPlayerMode(PlayerMode.mediaPlayer);
+      await _player.setVolume(1.0);
+    } catch (_) {}
+  }
+
+  Future<void> _recreatePlayer() async {
+    try {
+      await _player.stop();
+    } catch (_) {}
+    try {
+      await _player.release();
+    } catch (_) {}
+    try {
+      await _player.dispose();
+    } catch (_) {}
+    _player = AudioPlayer();
+    await _ensureAudioContext();
+  }
 
   Future<bool> speak({
     required String apiKey,
     required String text,
     required String voiceId,
     String? previousText,
+    bool allowVoiceFallback = false,
   }) async {
     final clean = _forSpeech(text);
-    if (clean.isEmpty || apiKey.trim().isEmpty) return false;
+    if (clean.isEmpty || apiKey.trim().isEmpty) {
+      lastPlayError = 'empty text or api key';
+      return false;
+    }
 
-    // Cancel previous playback FIRST, then take a fresh token.
-    // (Bug: token before stop() always mismatched → "ok" audio discarded / no sound.)
     await stop();
     final token = ++_playToken;
     lastUsedVoiceId = null;
     lastUsedFallback = false;
     lastPrimaryError = null;
+    lastPlayError = null;
 
-    // Use care/library voice only — do NOT silently fall back to free Bella.
-    // (Bella sounded "free plan" and hid real API failures.)
-    final requested = voiceId.trim().isNotEmpty
-        ? voiceId.trim()
-        : voiceCareRu;
-    final candidates = <String>[requested];
+    final requested =
+        voiceId.trim().isNotEmpty ? voiceId.trim() : voiceCareRu;
+    // Default: ONLY the chosen paid voice (no Bella/system flip).
+    final candidates = <String>[
+      requested,
+      if (allowVoiceFallback && requested != voiceCareRu) voiceCareRu,
+    ];
 
     try {
       Uint8List? bytes;
@@ -77,9 +126,10 @@ class ElevenLabsService {
         if (result.bytes != null && result.bytes!.isNotEmpty) {
           bytes = result.bytes;
           usedId = id;
-          lastUsedFallback = i > 0 || (requested == voiceCareRu && id != voiceCareRu);
-          if (i > 0 && lastPrimaryError == null) {
-            lastPrimaryError = 'primary voice unavailable, used fallback';
+          lastUsedFallback = i > 0;
+          if (i > 0) {
+            lastPrimaryError =
+                'primary voice failed, used ${id == voiceBella ? "Bella" : "Care"}';
           }
           break;
         }
@@ -87,50 +137,35 @@ class ElevenLabsService {
           lastPrimaryError = result.error ?? 'HTTP ${result.statusCode}';
         }
       }
-      if (bytes == null || bytes.isEmpty || usedId == null) return false;
-      if (token != _playToken) return false; // cancelled
+      if (bytes == null || bytes.isEmpty || usedId == null) {
+        lastPlayError = lastPrimaryError ?? 'empty audio from API';
+        return false;
+      }
+      if (token != _playToken) return false;
       lastUsedVoiceId = usedId;
 
-      // Chrome: HTML AudioElement is reliable; audioplayers often stays silent.
       if (kIsWeb) {
         final ok = await playMp3BytesWeb(
           bytes,
           token: token,
           currentToken: () => _playToken,
         );
+        if (!ok) lastPlayError = 'web audio play failed';
         return ok && token == _playToken;
       }
 
-      final done = Completer<void>();
-      StreamSubscription<void>? sub;
-      sub = _player.onPlayerComplete.listen((_) {
-        if (!done.isCompleted) done.complete();
-      });
+      // Always fresh player + media audio context after microphone.
+      await _recreatePlayer();
+      if (token != _playToken) return false;
 
-      await _player.stop();
-      await _player.setReleaseMode(ReleaseMode.stop);
-      await _player.play(BytesSource(bytes, mimeType: 'audio/mpeg'));
-
-      // Wait for end OR timeout; always stop if superseded
-      try {
-        await done.future.timeout(
-          Duration(seconds: 6 + (clean.length ~/ 10).clamp(4, 90)),
-        );
-      } on TimeoutException {
-        // Force stop if complete event never fired (common on web)
-        if (token == _playToken) {
-          await _player.stop();
-        }
-      } finally {
-        await sub.cancel();
-      }
-
-      if (token != _playToken) {
-        await _player.stop();
+      final played = await _playBytesNative(bytes, token: token);
+      if (!played) {
+        lastPlayError = lastPlayError ?? 'native play failed';
         return false;
       }
-      return true;
-    } catch (_) {
+      return token == _playToken;
+    } catch (e) {
+      lastPlayError = e.toString();
       try {
         await _player.stop();
       } catch (_) {}
@@ -141,19 +176,107 @@ class ElevenLabsService {
     }
   }
 
-  Future<Uint8List?> synthesize({
-    required String apiKey,
-    required String text,
-    required String voiceId,
-    String? previousText,
-  }) async {
-    final r = await synthesizeWithStatus(
-      apiKey: apiKey,
-      text: text,
-      voiceId: voiceId,
-      previousText: previousText,
-    );
-    return r.bytes;
+  Future<bool> _playBytesNative(Uint8List bytes, {required int token}) async {
+    File? temp;
+    var started = false;
+    try {
+      final dir = await getTemporaryDirectory();
+      temp = File(
+        '${dir.path}${Platform.pathSeparator}care_tts_$token.mp3',
+      );
+      await temp.writeAsBytes(bytes, flush: true);
+      if (!await temp.exists() || await temp.length() < 100) {
+        lastPlayError = 'temp mp3 not written';
+        return false;
+      }
+      if (token != _playToken) return false;
+
+      await _ensureAudioContext();
+
+      final done = Completer<void>();
+      StreamSubscription<void>? subComplete;
+      StreamSubscription<PlayerState>? subState;
+      subComplete = _player.onPlayerComplete.listen((_) {
+        if (!done.isCompleted) done.complete();
+      });
+      subState = _player.onPlayerStateChanged.listen((state) {
+        if (state == PlayerState.playing) started = true;
+        if (state == PlayerState.completed && !done.isCompleted) {
+          done.complete();
+        }
+      });
+
+      await _player.stop();
+      await _player.setVolume(1.0);
+      await _player.setReleaseMode(ReleaseMode.stop);
+      // setSource + resume is more reliable than play() alone on some devices
+      await _player.setSource(DeviceFileSource(temp.path));
+      await _player.resume();
+
+      // Wait until we know it started (or fail fast)
+      for (var i = 0; i < 20 && !started; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        if (token != _playToken) break;
+      }
+      if (!started) {
+        // Second attempt: play() API
+        await _player.stop();
+        await _player.play(DeviceFileSource(temp.path), volume: 1.0);
+        for (var i = 0; i < 20 && !started; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          if (token != _playToken) break;
+        }
+      }
+      if (!started) {
+        // Third: BytesSource
+        await _player.stop();
+        await _player.play(BytesSource(bytes, mimeType: 'audio/mpeg'), volume: 1.0);
+        for (var i = 0; i < 25 && !started; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 40));
+          if (token != _playToken) break;
+        }
+      }
+
+      if (!started) {
+        lastPlayError = 'player never reached playing state';
+        await subComplete.cancel();
+        await subState.cancel();
+        return false;
+      }
+
+      final maxWait = Duration(
+        seconds: 4 + (bytes.length ~/ 5000).clamp(3, 60),
+      );
+      try {
+        await done.future.timeout(maxWait);
+      } on TimeoutException {
+        // Heard audio if started — ok
+        try {
+          await _player.stop();
+        } catch (_) {}
+      } finally {
+        await subComplete.cancel();
+        await subState.cancel();
+      }
+
+      if (token != _playToken) {
+        try {
+          await _player.stop();
+        } catch (_) {}
+        return false;
+      }
+      return started;
+    } catch (e) {
+      lastPlayError = e.toString();
+      return false;
+    } finally {
+      // Delay delete so decoder can finish reading the file
+      Future<void>.delayed(const Duration(seconds: 2), () async {
+        try {
+          if (temp != null && await temp.exists()) await temp.delete();
+        } catch (_) {}
+      });
+    }
   }
 
   Future<ElevenSynthResult> synthesizeWithStatus({
@@ -169,7 +292,6 @@ class ElevenLabsService {
     final body = <String, dynamic>{
       'text': text,
       'model_id': modelId,
-      // Calm, steady delivery for older listeners (less drama, more clarity).
       'voice_settings': {
         'stability': 0.78,
         'similarity_boost': 0.72,
@@ -192,7 +314,7 @@ class ElevenLabsService {
             },
             body: jsonEncode(body),
           )
-          .timeout(const Duration(seconds: 45));
+          .timeout(const Duration(seconds: 20));
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
         final snippet = response.body.length > 280
@@ -201,6 +323,12 @@ class ElevenLabsService {
         return ElevenSynthResult(
           statusCode: response.statusCode,
           error: 'HTTP ${response.statusCode}: $snippet',
+        );
+      }
+      if (response.bodyBytes.isEmpty) {
+        return const ElevenSynthResult(
+          statusCode: 200,
+          error: 'empty body bytes',
         );
       }
       return ElevenSynthResult(
@@ -223,14 +351,14 @@ class ElevenLabsService {
         .replaceAll('\n', ' ')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
-    if (t.length > 700) {
-      t = '${t.substring(0, 700).trim()}…';
+    if (t.length > 360) {
+      t = '${t.substring(0, 360).trim()}…';
     }
     return t;
   }
 
   Future<void> stop() async {
-    _playToken++; // invalidate in-flight speak
+    _playToken++;
     try {
       await stopMp3Web();
     } catch (_) {}
@@ -244,7 +372,9 @@ class ElevenLabsService {
     try {
       stopMp3Web();
     } catch (_) {}
-    _player.dispose();
+    try {
+      _player.dispose();
+    } catch (_) {}
     _client.close();
   }
 }

@@ -1,6 +1,10 @@
+import 'dart:async';
+
 import 'document_service.dart';
+import 'family_cloud_service.dart';
 import 'grok_service.dart';
 import 'health_service.dart';
+import 'location_service.dart';
 import 'memory_service.dart';
 import 'payment_service.dart';
 import 'reminder_service.dart';
@@ -8,6 +12,7 @@ import 'safety_service.dart';
 import 'settings_service.dart';
 import 'sos_service.dart';
 import 'task_service.dart';
+import 'wearable_service.dart';
 
 enum AgentAction {
   none,
@@ -19,6 +24,8 @@ enum AgentAction {
   sos,
   showCaregiver,
   showHealth,
+  /// Unified in-app folders (reminders, tasks, bills, rx, docs).
+  showVault,
 }
 
 /// CareAgent brain: Grok (xAI) for all dialogue + local tools/fallback.
@@ -32,6 +39,9 @@ class AgentService {
     required this.settings,
     required this.health,
     required this.safety,
+    this.location,
+    this.wearable,
+    this.familyCloud,
     GrokService? grok,
     SosService? sos,
   })  : grok = grok ?? GrokService(),
@@ -45,6 +55,9 @@ class AgentService {
   final SettingsService settings;
   final HealthService health;
   final SafetyService safety;
+  final LocationService? location;
+  final WearableService? wearable;
+  final FamilyCloudService? familyCloud;
   final GrokService grok;
   final SosService sos;
 
@@ -152,32 +165,53 @@ class AgentService {
       return finish(scam, intent: 'scam_warn');
     }
 
-    // ——— Med confirmation ———
+    // ——— Med confirmation (stops nagging + notifies family) ———
     if (_any(lower, const [
       'принял',
       'приняла',
       'выпил',
       'выпила',
+      'лекарство принято',
+      'таблетки принял',
+      'таблетки приняла',
       'took it',
       'i took',
       'done med',
+      'medicine taken',
     ])) {
+      final pendingId = health.pendingReminderId;
       final name = health.pendingMedConfirm ??
           (memory.medications.isNotEmpty
               ? memory.medications.first['name'] ?? 'лекарство'
               : (ru ? 'лекарство' : 'medicine'));
       await health.logMedication(name: name, taken: true);
-      await health.setPendingMedConfirm(null);
+      final ack = await reminders.acknowledgeMedicine(pendingId ?? name);
+      await health.clearPendingMed();
       await safety.addAlert(
         type: 'med_taken',
         messageRu: 'Лекарство принято: $name',
         messageEn: 'Medication taken: $name',
         severity: 'info',
       );
+      await familyCloud?.publishAlert(
+        type: 'med_taken',
+        messageRu: 'Лекарство принято: $name',
+        messageEn: 'Medication taken: $name',
+        severity: 'info',
+      );
+      unawaited(familyCloud?.pushLocal());
+      final next = ack?.scheduledAt;
+      final nextLine = next == null
+          ? ''
+          : (ru
+              ? ' Следующее напоминание: ${next.hour.toString().padLeft(2, '0')}:${next.minute.toString().padLeft(2, '0')} завтра/по расписанию.'
+              : ' Next reminder: ${next.hour.toString().padLeft(2, '0')}:${next.minute.toString().padLeft(2, '0')}.');
       return finish(
         ru
-            ? 'Хорошо, записал: «$name» принято. Если станет хуже — скажите мне или обратитесь к врачу.'
-            : 'Got it — logged "$name" as taken. If you feel worse, tell me or see a doctor.',
+            ? 'Хорошо, «$name» принято. Семье отправил отметку. Напоминания об этом приёме остановил.$nextLine '
+                'Если станет хуже — скажите или к врачу.'
+            : 'Got it — "$name" taken. Family notified. Stopped nagging for this dose.$nextLine '
+                'If you feel worse, tell me or see a doctor.',
         intent: 'med_taken',
       );
     }
@@ -198,20 +232,114 @@ class AgentService {
       ).firstMatch(text);
       if (why != null) reason = why.group(2);
       await health.logMedication(name: name, taken: false, reason: reason);
-      await health.setPendingMedConfirm(null);
+      // Keep nagging — do NOT clear pending or acknowledge.
       await safety.addAlert(
         type: 'med_skipped',
-        messageRu: 'Пропуск лекарства: $name',
-        messageEn: 'Missed medication: $name',
+        messageRu: 'Пока не принято: $name — напомню снова',
+        messageEn: 'Not taken yet: $name — will remind again',
+        severity: 'warn',
+      );
+      await familyCloud?.publishAlert(
+        type: 'med_skipped',
+        messageRu: 'Пока не принято: $name',
+        messageEn: 'Not taken yet: $name',
         severity: 'warn',
       );
       return finish(
         ru
             ? 'Понял, «$name» пока не принято${reason != null ? ' ($reason)' : ''}. '
-                'Напомню чуть позже. Если плохо — скажите.'
+                'Буду напоминать каждые несколько минут, пока не скажете «принял» или «отключи напоминание».'
             : 'Understood, "$name" not taken yet${reason != null ? ' ($reason)' : ''}. '
-                'I will remind you later.',
+                'I will keep reminding until you say "I took it" or "stop reminder".',
         intent: 'med_skipped',
+      );
+    }
+
+    // ——— Delete / disable reminders (voice) ———
+    if (_any(lower, const [
+          'отключи напоминание',
+          'отключить напоминание',
+          'выключи напоминание',
+          'убери напоминание',
+          'удали напоминание',
+          'удалить напоминание',
+          'сотри напоминание',
+          'отмени напоминание',
+          'стоп напоминание',
+          'не напоминай про',
+          'удали все напоминания',
+          'отключи все напоминания',
+          'disable reminder',
+          'stop this reminder',
+          'cancel reminder',
+          'delete reminder',
+          'remove reminder',
+          'turn off reminder',
+        ]) ||
+        (RegExp(r'удал\w*|отключ\w*|выключ\w*|убери|сотри|отмени',
+                    caseSensitive: false)
+                .hasMatch(lower) &&
+            RegExp(r'напомин', caseSensitive: false).hasMatch(lower))) {
+      if (RegExp(r'все\s+напомин|all\s+remind', caseSensitive: false)
+          .hasMatch(lower)) {
+        final n = await reminders.removeAllActive();
+        await health.clearPendingMed();
+        unawaited(familyCloud?.pushLocal());
+        return finish(
+          ru
+              ? (n > 0
+                  ? 'Удалил все напоминания ($n).'
+                  : 'Активных напоминаний не было.')
+              : (n > 0
+                  ? 'Deleted all reminders ($n).'
+                  : 'No active reminders.'),
+          action: AgentAction.showReminders,
+          intent: 'reminder_delete_all',
+        );
+      }
+      final pendingId = health.pendingReminderId;
+      int n = 0;
+      if (pendingId != null) {
+        await reminders.remove(pendingId);
+        n = 1;
+        await health.clearPendingMed();
+      } else {
+        var q = text
+            .replaceAll(
+              RegExp(
+                r'отключ\w*\s+напоминани\w*|выключ\w*\s+напоминани\w*|'
+                r'удал\w*\s+напоминани\w*|убери\s+напоминани\w*|'
+                r'сотри\s+напоминани\w*|отмени\s+напоминани\w*|'
+                r'не\s+напоминай\s+про|disable\s+reminder|stop\s+this\s+reminder|'
+                r'cancel\s+reminder|delete\s+reminder|remove\s+reminder',
+                caseSensitive: false,
+              ),
+              '',
+            )
+            .trim();
+        if (q.isEmpty && health.pendingMedConfirm != null) {
+          q = health.pendingMedConfirm!;
+        }
+        n = await reminders.disableMatching(q);
+        if (n == 0 && q.isEmpty && reminders.open.isNotEmpty) {
+          // «удали напоминание» without title → last active
+          final last = reminders.open.first;
+          await reminders.remove(last.id);
+          n = 1;
+        }
+        await health.clearPendingMed();
+      }
+      unawaited(familyCloud?.pushLocal());
+      return finish(
+        ru
+            ? (n > 0
+                ? 'Удалил напоминание ($n). Скажите «напомни …», если нужно снова.'
+                : 'Не нашёл такое напоминание. Скажите: «удали напоминание про …» или «удали все напоминания».')
+            : (n > 0
+                ? 'Deleted reminder ($n). Say "remind me …" anytime.'
+                : 'No matching reminder. Try "delete reminder about …".'),
+        action: AgentAction.showReminders,
+        intent: 'reminder_disable',
       );
     }
 
@@ -224,6 +352,18 @@ class AgentService {
       'no notifications',
       'stop notifications',
     ])) {
+      // If about a specific med — disable matching, else global privacy
+      if (health.pendingMedConfirm != null || health.pendingReminderId != null) {
+        final id = health.pendingReminderId;
+        if (id != null) await reminders.disable(id);
+        await health.clearPendingMed();
+        return finish(
+          ru
+              ? 'Остановил текущее напоминание о лекарстве.'
+              : 'Stopped the current medicine reminder.',
+          intent: 'reminder_disable',
+        );
+      }
       await safety.setNotificationsAllowed(false);
       await safety.setInterventionLevel('minimal');
       return finish(
@@ -280,12 +420,15 @@ class AgentService {
             ];
       final day = days[now.weekday - 1];
       final place = memory.facts['place'] ?? (ru ? 'дома' : 'at home');
+      final geo = location?.brief(ru: ru) ?? '';
+      final clock =
+          '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
       return finish(
         ru
-            ? 'Сегодня $day, ${now.day}.${now.month.toString().padLeft(2, '0')}.${now.year}. '
-                'Вы $place. Я рядом. Чем помочь?'
-            : 'Today is $day, ${now.month}/${now.day}/${now.year}. '
-                'You are $place. I am here. How can I help?',
+            ? 'Сейчас $clock, $day, ${now.day}.${now.month.toString().padLeft(2, '0')}.${now.year} (ваше местное время). '
+                'Вы $place. ${geo.isNotEmpty ? '$geo ' : ''}Я рядом. Чем помочь?'
+            : 'It is $clock, $day, ${now.month}/${now.day}/${now.year} (your local time). '
+                'You are $place. ${geo.isNotEmpty ? '$geo ' : ''}I am here. How can I help?',
         intent: 'orientation',
       );
     }
@@ -541,16 +684,21 @@ class AgentService {
       if (parsed == null) {
         return finish(
           ru
-              ? 'Например: «добавь напоминание на 18:00 позвонить маме».'
-              : 'Example: "add reminder at 18:00 call mom".',
+              ? 'Например: «напомни в 18:00 принять лекарство» или «добавь напоминание на 9:00 витамины».'
+              : 'Example: "remind me at 18:00 to take medicine".',
           intent: 'reminder',
         );
       }
+      final scheduled = reminders.resolveLocalSchedule(parsed.time);
       final item = await reminders.add(
         title: parsed.title,
         forWhom: parsed.forWhom,
         timeLabel: parsed.time,
         isMedicine: parsed.medicine,
+        scheduledAt: scheduled,
+        placeLabel: parsed.place,
+        naggingEnabled: true,
+        recurringDaily: parsed.medicine,
       );
       if (parsed.medicine) {
         await memory.addMedication(
@@ -559,14 +707,32 @@ class AgentService {
           schedule: parsed.time ?? (ru ? 'по напоминанию' : 'on reminder'),
         );
       }
+      final clock = scheduled == null
+          ? ''
+          : '${scheduled.hour.toString().padLeft(2, '0')}:${scheduled.minute.toString().padLeft(2, '0')}';
+      final place = item.placeLabel != null ? ' (${item.placeLabel})' : '';
+      final mins = scheduled == null
+          ? null
+          : scheduled.difference(DateTime.now()).inMinutes;
+      final eta = mins == null
+          ? ''
+          : (mins <= 0
+              ? (ru ? ' (сейчас)' : ' (now)')
+              : (ru ? ' (через $mins мин)' : ' (in $mins min)'));
       return finish(
         ru
-            ? 'Напоминание$greet: «${item.title}»'
-                '${item.timeLabel != null ? ' на ${item.timeLabel}' : ''}'
-                ' — ${memory.displayName(item.forWhom)}.'
-            : 'Reminder$greet: "${item.title}"'
-                '${item.timeLabel != null ? ' at ${item.timeLabel}' : ''}'
-                ' — ${item.forWhom}.',
+            ? 'Напоминание$greet: «${item.title}»$place'
+                '${clock.isNotEmpty ? ' в $clock по местному времени$eta' : ''}'
+                ' — ${memory.displayName(item.forWhom)}. '
+                'Сработает даже если экран выключен — разрешите уведомления. '
+                '${item.isMedicine ? 'Буду повторять, пока не скажете «принял» или «отключи напоминание». ' : ''}'
+                'Проверка: «напомни через 1 минуту выпить воду».'
+            : 'Reminder$greet: "${item.title}"$place'
+                '${clock.isNotEmpty ? ' at $clock local$eta' : ''}'
+                ' — ${item.forWhom}. '
+                'Works with screen off if notifications are allowed. '
+                '${item.isMedicine ? 'I re-remind until "I took it" or "stop reminder". ' : ''}'
+                'Test: "remind me in 1 minute to drink water".',
         action: AgentAction.showReminders,
         intent: 'reminder',
       );
@@ -615,6 +781,9 @@ class AgentService {
             forWhom: parsedMed.forWhom,
             timeLabel: parsedMed.schedule,
             isMedicine: true,
+            scheduledAt: reminders.resolveLocalSchedule(parsedMed.schedule),
+            naggingEnabled: true,
+            recurringDaily: true,
           );
         }
         return finish(
@@ -670,22 +839,26 @@ class AgentService {
       );
     }
 
-    // ——— Virtual card (stub) ———
+    // ——— Payments / card removed from sellable surface ———
     if (_any(lower, const [
       'виртуальная карта',
-      'карта',
       'баланс карты',
       'virtual card',
       'card balance',
       'my card',
+      'оплати',
+      'оплатить',
+      'заплати',
+      'pay bill',
     ])) {
       return finish(
-        payments.formatSummary(ru: ru),
-        action: AgentAction.showCard,
-        intent: 'card',
+        ru
+            ? 'Оплата счетов и карта в «Рядом» не подключены — так безопаснее. Я помогаю с SOS, лекарствами, напоминаниями и связью с семьёй.'
+            : 'Bill pay and cards are not in Near — safer that way. I help with SOS, meds, reminders, and family.',
+        intent: 'card_removed',
       );
     }
-    if (_any(lower, const [
+    if (false && _any(lower, const [
       'оплати',
       'оплатить',
       'заплати',
@@ -725,16 +898,18 @@ class AgentService {
       );
     }
 
-    // ——— Name learning ———
+    // ——— Name learning / change ———
     final nameMatch = RegExp(
-      r"(?:меня зовут|мое имя|моё имя|my name is)\s+([a-zA-Zа-яА-ЯёЁ\-]{2,30})",
+      r"(?:меня зовут|мое имя|моё имя|зови меня|назови меня|смени имя на|измени имя на|запомни имя|my name is|call me|change my name to|set my name to)\s+([a-zA-Zа-яА-ЯёЁ\-]{2,30})",
       caseSensitive: false,
     ).firstMatch(text);
     if (nameMatch != null) {
       final n = nameMatch.group(1)!;
       await memory.setUserName(n);
       return finish(
-        ru ? 'Приятно, $n. Запомнил ваше имя.' : 'Nice to meet you, $n.',
+        ru
+            ? 'Хорошо. Теперь буду обращаться к вам: $n.'
+            : 'Got it. I will call you $n.',
         intent: 'name',
       );
     }
@@ -992,7 +1167,8 @@ class AgentService {
     final localSide = await _applyLocalTools(userText, locale: locale);
 
     final system = _buildSystemPrompt(locale: locale, localSide: localSide);
-    final history = _buildChatHistory(limit: 36);
+    // Short history + short replies = much lower latency for voice UI.
+    final history = _buildChatHistory(limit: 12);
     final messages = <Map<String, String>>[
       {'role': 'system', 'content': system},
       ...history,
@@ -1002,8 +1178,8 @@ class AgentService {
     final result = await grok.chat(
       apiKey: settings.apiKey,
       messages: messages,
-      temperature: 0.82,
-      maxTokens: 800,
+      temperature: 0.7,
+      maxTokens: 220,
     );
 
     if (!result.ok || result.text == null || result.text!.trim().isEmpty) {
@@ -1117,6 +1293,49 @@ class AgentService {
     final medToday = health.medLogsToday();
     final vitalsLine = health.vitalsBrief(ru: ru);
 
+    final now = DateTime.now(); // device local time
+    final tzMin = now.timeZoneOffset.inMinutes;
+    final tzSign = tzMin >= 0 ? '+' : '-';
+    final tzH = (tzMin.abs() ~/ 60).toString().padLeft(2, '0');
+    final tzM = (tzMin.abs() % 60).toString().padLeft(2, '0');
+    final weekdaysRu = const [
+      'понедельник',
+      'вторник',
+      'среда',
+      'четверг',
+      'пятница',
+      'суббота',
+      'воскресенье',
+    ];
+    final weekdaysEn = const [
+      'Monday',
+      'Tuesday',
+      'Wednesday',
+      'Thursday',
+      'Friday',
+      'Saturday',
+      'Sunday',
+    ];
+    final wd = ru ? weekdaysRu[now.weekday - 1] : weekdaysEn[now.weekday - 1];
+    final localClock =
+        '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')} '
+        '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+    final localTimeLine = ru
+        ? 'ЛОКАЛЬНОЕ ВРЕМЯ УСТРОЙСТВА: $wd, $localClock (UTC$tzSign$tzH:$tzM). '
+            'Всегда опирайся на ЭТО время (утро/день/вечер, «сегодня/завтра»). '
+            'Напоминания срабатывают по этому времени и повторяются, пока пользователь не скажет «принял» / «отключи напоминание».'
+        : 'DEVICE LOCAL TIME: $wd, $localClock (UTC$tzSign$tzH:$tzM). '
+            'Always use THIS clock for morning/evening and today/tomorrow. '
+            'Reminders fire on this clock and re-nag until "I took it" / "stop reminder".';
+
+    final geoLine = location?.brief(ru: ru) ?? '';
+    final wearLine = wearable?.brief(ru: ru) ?? '';
+    final dueNags = reminders
+        .dueForFire(now)
+        .map((r) => r.title)
+        .take(3)
+        .join(', ');
+
     return '''
 You are CareAgent (Заботливый) — a warm voice companion for older adults and their families,
 powered by Grok (xAI). Prefer voice-friendly, age-adapted speech.
@@ -1125,6 +1344,8 @@ LANGUAGE: speak ${ru ? 'clear simple Russian' : 'clear simple English'}
 unless the user switches. Calm pace. Short sentences. No slang, no jargon.
 If the user seems confused or re-asks — REPHRASE, do not repeat the same words.
 
+$localTimeLine
+
 PERSONALITY & RULES:
 - Warm, patient, respectful (like a kind family member).
 - Empathetic first, then practical help.
@@ -1132,10 +1353,12 @@ PERSONALITY & RULES:
   If minimal — only critical reminders. If detailed — more context.
 - Prefer living dialogue; lists only when needed.
 - Spoken-friendly (TTS). No markdown/tables.
+- Keep answers SHORT for voice: 1–3 short sentences when possible.
 - ALWAYS include medical disclaimer when discussing health:
   ${ru ? '«Это не замена врачу. При ухудшении обратитесь к врачу или 112.»' : '"Not medical advice. If worse, see a doctor or call emergency services."'}
 - Never pressure. Honor "stop reminding" / privacy.
 - Tone preference: $tone. Busy: $busy.
+- If user says "зови меня X" / "меня зовут X" / "change my name to X" — confirm the name (device stores it).
 
 USER & FAMILY MEMORY (always use when relevant):
 - User name: $name
@@ -1158,28 +1381,39 @@ $rems
 Documents:
 $docs
 
-Virtual card (demo only):
+Payments/cards: not available (removed for safety/sales clarity).
+Virtual card (disabled):
 $card
 
 Emergency contacts: ${contacts.isEmpty ? '—' : contacts}
 Meds logged today: ${medToday.length}
 $vitalsLine
 
+Location analysis: ${geoLine.isEmpty ? 'n/a' : geoLine}
+Wearable / pulse: ${wearLine.isEmpty ? 'n/a' : wearLine}
+Due/nagging now: ${dueNags.isEmpty ? 'none' : dueNags}
 Proactive cues: ${proactiveHints.isEmpty ? 'none' : proactiveHints.join('; ')}
 $side
 
 You can help with: meds (ask "принял?"), vitals ("давление 130 на 80"),
-tasks, reminders, bills, orientation (day/date), emotional support, SOS.
+tasks, reminders, bills, folders/vault, OCR scans, orientation, SOS.
 Real emergencies: stay calm, urge 112 / local emergency, use SOS flow.
+
+APP FOLDERS (on device — real storage):
+- Reminders, Tasks, Bills, Prescriptions, Other documents
+- Voice: "открой папки", "покажи напоминания", "скан документа"
+- When the line "Just executed on-device" appears above, that action ALREADY ran.
+  Confirm it; do NOT invent a save if that line is missing.
+- NEVER say you saved a reminder/task/document unless on-device tools ran.
 
 REPLY STYLE EXAMPLES (feel, not copy):
 - RU: «Я рядом. Давай разберёмся спокойно — что сейчас больше всего давит?»
 - EN: "I'm here with you. Want to tackle the most urgent thing first, or just talk for a moment?"
 
 At the VERY END of your reply, on its own line, output exactly one tag:
-[[ACTION:none]] or [[ACTION:show_tasks]] or [[ACTION:show_documents]] or [[ACTION:show_reminders]] or [[ACTION:show_card]] or [[ACTION:pick_document]] or [[ACTION:sos]] or [[ACTION:show_caregiver]] or [[ACTION:show_health]]
+[[ACTION:none]] or [[ACTION:show_tasks]] or [[ACTION:show_documents]] or [[ACTION:show_reminders]] or [[ACTION:show_card]] or [[ACTION:pick_document]] or [[ACTION:sos]] or [[ACTION:show_caregiver]] or [[ACTION:show_health]] or [[ACTION:show_vault]]
 
-No code fences. Usually 2–5 short calm sentences.
+No code fences. Prefer 1–3 short calm sentences (voice latency).
 ''';
   }
 
@@ -1212,7 +1446,7 @@ No code fences. Usually 2–5 short calm sentences.
     var action = AgentAction.none;
 
     final actionRe = RegExp(
-      r'\[\[ACTION:\s*(none|show_tasks|show_documents|show_reminders|show_card|pick_document|sos|show_caregiver|show_health)\s*\]\]',
+      r'\[\[ACTION:\s*(none|show_tasks|show_documents|show_reminders|show_card|pick_document|sos|show_caregiver|show_health|show_vault)\s*\]\]',
       caseSensitive: false,
     );
     final match = actionRe.firstMatch(text);
@@ -1251,6 +1485,8 @@ No code fences. Usually 2–5 short calm sentences.
         return AgentAction.showCaregiver;
       case 'show_health':
         return AgentAction.showHealth;
+      case 'show_vault':
+        return AgentAction.showVault;
       default:
         return AgentAction.none;
     }
@@ -1263,6 +1499,154 @@ No code fences. Usually 2–5 short calm sentences.
   }) async {
     final ru = locale == AgentLocale.ru;
     final lower = text.toLowerCase();
+
+    // Heart rate / wearable pulse
+    final hrFromWear = wearable?.parseHeartRateSpeech(text);
+    if (hrFromWear != null) {
+      await wearable!.recordHeartRate(hrFromWear, source: 'voice');
+      await health.recordPulse(hrFromWear, ru: ru, source: 'wearable');
+      final analysis = wearable!.analyzeBpm(hrFromWear);
+      if (analysis.severity == 'warn') {
+        await safety.addAlert(
+          type: 'pulse_warn',
+          messageRu: analysis.messageRu,
+          messageEn: analysis.messageEn,
+          severity: 'warn',
+        );
+        await familyCloud?.publishAlert(
+          type: 'pulse_warn',
+          messageRu: analysis.messageRu,
+          messageEn: analysis.messageEn,
+          severity: 'warn',
+        );
+      }
+      return _LocalSideEffect(
+        spoken: ru
+            ? 'Записал пульс $hrFromWear${wearable!.isPaired ? ' (${wearable!.pairedName})' : ''}. '
+                '${analysis.messageRu}'
+            : 'Logged heart rate $hrFromWear${wearable!.isPaired ? ' (${wearable!.pairedName})' : ''}. '
+                '${analysis.messageEn}',
+        action: AgentAction.showHealth,
+        intent: 'pulse',
+        forceAppend: true,
+      );
+    }
+
+    // Pair wearable: «подключи браслет Mi Band», «pair watch Galaxy»
+    final pairM = RegExp(
+      r'(?:подключ\w*|сопряж\w*|pair|connect)\s+(?:браслет|часы|band|watch)?\s*(.+)?$',
+      caseSensitive: false,
+    ).firstMatch(text.trim());
+    if (pairM != null &&
+        _any(lower, const [
+          'браслет',
+          'часы',
+          'band',
+          'watch',
+          'подключ',
+          'сопряж',
+          'pair',
+        ])) {
+      var name = (pairM.group(1) ?? '').trim();
+      name = name
+          .replaceAll(
+            RegExp(r'^(браслет|часы|band|watch)\s*', caseSensitive: false),
+            '',
+          )
+          .trim();
+      if (name.isEmpty) name = ru ? 'Умный браслет' : 'Smart band';
+      final kind = lower.contains('час') || lower.contains('watch')
+          ? 'watch'
+          : 'band';
+      await wearable?.pair(name: name, kind: kind);
+      return _LocalSideEffect(
+        spoken: ru
+            ? 'Запомнил «$name». Пульс можно сказать голосом: «пульс 72». Авто-BLE браслетов в «Рядом» нет — фокус на SOS и лекарствах.'
+            : 'Saved "$name". Say "pulse 72" by voice. No fake BLE pairing in Near — we focus on SOS and meds.',
+        action: AgentAction.showHealth,
+        intent: 'wearable_pair',
+        forceAppend: true,
+      );
+    }
+
+    // Set home from GPS: «запомни дом здесь»
+    if (_any(lower, const [
+      'запомни дом',
+      'дом здесь',
+      'set home here',
+      'remember home',
+      'это дом',
+    ])) {
+      final loc = location;
+      if (loc == null) {
+        return _LocalSideEffect(
+          spoken: ru ? 'Геолокация недоступна.' : 'Location unavailable.',
+          intent: 'geo_home',
+          forceAppend: true,
+        );
+      }
+      final pos = await loc.refresh(highAccuracy: true);
+      if (pos == null) {
+        return _LocalSideEffect(
+          spoken: ru
+              ? 'Не удалось получить GPS. Включите геолокацию и разрешите доступ.'
+              : 'Could not get GPS. Enable location and allow access.',
+          intent: 'geo_home',
+          forceAppend: true,
+        );
+      }
+      await loc.setHome(lat: pos.latitude, lng: pos.longitude);
+      await memory.rememberFact('place', ru ? 'дома' : 'at home');
+      return _LocalSideEffect(
+        spoken: ru
+            ? 'Запомнил «дом» здесь. Буду понимать, когда вы рядом или далеко.'
+            : 'Saved home here. I will know when you are near or far.',
+        intent: 'geo_home',
+        forceAppend: true,
+      );
+    }
+
+    // Where am I / geo brief
+    if (_any(lower, const [
+      'где я сейчас',
+      'моя геолокация',
+      'my location',
+      'where am i now',
+      'анализ гео',
+    ])) {
+      await location?.refresh();
+      final geo = location?.brief(ru: ru) ??
+          (ru ? 'Геолокация недоступна.' : 'Location unavailable.');
+      return _LocalSideEffect(
+        spoken: geo,
+        intent: 'geo_brief',
+        forceAppend: true,
+      );
+    }
+
+    // Wearable brief
+    if (_any(lower, const [
+      'пульс',
+      'браслет',
+      'часы',
+      'heart rate',
+      'wearable',
+      'показатели браслета',
+    ]) &&
+        !_any(lower, const ['подключ', 'pair', 'сопряж'])) {
+      // If no number parsed above, give brief
+      if (wearable?.parseHeartRateSpeech(text) == null) {
+        return _LocalSideEffect(
+          spoken: wearable?.brief(ru: ru) ??
+              (ru
+                  ? 'Скажите «пульс 72» или «подключи браслет».'
+                  : 'Say "heart rate 72" or "pair band".'),
+          action: AgentAction.showHealth,
+          intent: 'wearable_brief',
+          forceAppend: true,
+        );
+      }
+    }
 
     // Vitals from speech
     final vital = await health.recordFromSpeech(text, ru: ru);
@@ -1520,25 +1904,139 @@ No code fences. Usually 2–5 short calm sentences.
       }
     }
 
-    // Reminder
+    // Reminder / "папка напоминаний" / "задание на завтра" / soft save
     if (_any(lower, const [
-      'добавь напоминание',
-      'добавить напоминание',
-      'напомни',
-      'add reminder',
-      'remind me',
-    ])) {
+          'добавь напоминание',
+          'добавить напоминание',
+          'напомни',
+          'напоминание',
+          'папк',
+          'папку напомина',
+          'запиши',
+          'записать',
+          'сохрани',
+          'сохранить',
+          'задание',
+          'add reminder',
+          'remind me',
+          'reminder',
+          'save reminder',
+          'note for',
+        ]) &&
+        !_any(lower, const [
+          'задач', // pure tasks handled above / below
+          'task',
+          'оплат',
+          'pay ',
+        ])) {
       final created = await reminders.tryParseAndAdd(text, ru: ru);
       if (created != null) {
+        final when = created.timeLabel != null
+            ? (ru ? ' (${created.timeLabel})' : ' (${created.timeLabel})')
+            : '';
         return _LocalSideEffect(
           spoken: ru
-              ? 'Напоминание: «${created.title}».'
-              : 'Reminder: "${created.title}".',
+              ? 'Сохранил в папку «Напоминания»: «${created.title}»$when. '
+                  'Скажите «открой напоминания», чтобы посмотреть.'
+              : 'Saved to Reminders folder: "${created.title}"$when. '
+                  'Say "open reminders" to view.',
           action: AgentAction.showReminders,
           intent: 'reminder',
           forceAppend: true,
         );
       }
+    }
+
+    // Task-style save into tasks folder (not reminders)
+    if (_any(lower, const [
+          'добавь задачу',
+          'добавить задачу',
+          'создай задачу',
+          'запиши задачу',
+          'в папку задач',
+          'папка задач',
+          'add task',
+          'create task',
+          'save task',
+        ]) ||
+        (_any(lower, const ['запиши', 'сохрани']) &&
+            _any(lower, const ['задач', 'task']))) {
+      final parsed = tasks.parseAddCommand(text) ??
+          _softParseTask(text, ru: ru);
+      if (parsed != null && parsed.title.isNotEmpty) {
+        final assignee = parsed.assignee == '__auto__'
+            ? memory.preferredAssignee()
+            : parsed.assignee;
+        DateTime? due;
+        if (RegExp(r'завтра|tomorrow', caseSensitive: false).hasMatch(text)) {
+          final n = DateTime.now().add(const Duration(days: 1));
+          due = DateTime(n.year, n.month, n.day);
+        }
+        final task = await tasks.add(
+          title: parsed.title,
+          assignee: assignee,
+          dueDate: due,
+        );
+        await memory.learnPreferredAssignee(assignee);
+        return _LocalSideEffect(
+          spoken: ru
+              ? 'Сохранил в папку «Задачи»: «${task.title}» → ${memory.displayName(task.assignee)}'
+                  '${due != null ? ' (завтра)' : ''}.'
+              : 'Saved to Tasks: "${task.title}" → ${task.assignee}'
+                  '${due != null ? ' (tomorrow)' : ''}.',
+          action: AgentAction.showTasks,
+          intent: 'add_task',
+          forceAppend: true,
+        );
+      }
+    }
+
+    // Open vault / folders
+    if (_any(lower, const [
+      'открой папки',
+      'открой все папки',
+      'покажи папки',
+      'мои папки',
+      'папки',
+      'хранилищ',
+      'open folders',
+      'show folders',
+      'my folders',
+      'vault',
+    ])) {
+      final brief = _vaultBrief(ru: ru);
+      return _LocalSideEffect(
+        spoken: ru
+            ? 'Открываю папки приложения.\n$brief'
+            : 'Opening app folders.\n$brief',
+        action: AgentAction.showVault,
+        intent: 'vault',
+        forceAppend: true,
+      );
+    }
+
+    // Scan / photo document → OCR folders
+    if (_any(lower, const [
+      'скан',
+      'сканируй',
+      'сфот',
+      'фото документ',
+      'сфотографируй',
+      'загрузи документ',
+      'scan document',
+      'scan bill',
+      'photo document',
+      'take photo of',
+      'ocr',
+    ])) {
+      return _LocalSideEffect(
+        spoken: ru
+            ? 'Открою камеру или галерею. Скан разберу и разложу: счёт, рецепт или документы.'
+            : 'Opening camera/gallery. I will OCR and file as bill, prescription, or document.',
+        action: AgentAction.pickDocument,
+        intent: 'scan',
+        forceAppend: true,
+      );
     }
 
     // Medicine schedule add
@@ -1550,13 +2048,28 @@ No code fences. Usually 2–5 short calm sentences.
           forWhom: med.forWhom,
           schedule: med.schedule,
         );
+        final sched = reminders.resolveLocalSchedule(med.schedule);
+        final rem = await reminders.add(
+          title: med.name,
+          forWhom: med.forWhom,
+          timeLabel: med.schedule,
+          isMedicine: true,
+          scheduledAt: sched,
+          naggingEnabled: true,
+          recurringDaily: true,
+        );
         await health.setPendingMedConfirm(med.name);
+        await health.setPendingReminderId(rem.id);
+        final clock = sched == null
+            ? med.schedule
+            : '${sched.hour.toString().padLeft(2, '0')}:${sched.minute.toString().padLeft(2, '0')}';
         return _LocalSideEffect(
           spoken: ru
-              ? 'Запомнил «${med.name}» для ${memory.displayName(med.forWhom)} (${med.schedule}). '
-                  'Когда примете — скажите «принял». Это не замена врачу.'
-              : 'Saved "${med.name}" for ${med.forWhom} (${med.schedule}). '
-                  'Say "I took it" after. Not medical advice.',
+              ? 'Запомнил «${med.name}» для ${memory.displayName(med.forWhom)} в $clock (местное время). '
+                  'Буду напоминать, пока не скажете «принял» или «отключи напоминание». '
+                  'Семье уйдёт отметка, когда примете. Это не замена врачу.'
+              : 'Saved "${med.name}" for ${med.forWhom} at $clock local time. '
+                  'I will re-remind until "I took it" or "stop reminder". Family gets a notice when taken. Not medical advice.',
           intent: 'medicine',
           forceAppend: true,
         );
@@ -1587,17 +2100,20 @@ No code fences. Usually 2–5 short calm sentences.
       }
     }
 
-    // Name
+    // Name change
     final nameMatch = RegExp(
-      r"(?:меня зовут|мое имя|моё имя|my name is)\s+([a-zA-Zа-яА-ЯёЁ\-]{2,30})",
+      r"(?:меня зовут|мое имя|моё имя|зови меня|назови меня|смени имя на|измени имя на|запомни имя|my name is|call me|change my name to|set my name to)\s+([a-zA-Zа-яА-ЯёЁ\-]{2,30})",
       caseSensitive: false,
     ).firstMatch(text);
     if (nameMatch != null) {
       final n = nameMatch.group(1)!;
       await memory.setUserName(n);
       return _LocalSideEffect(
-        spoken: ru ? 'Имя сохранено: $n.' : 'Name saved: $n.',
+        spoken: ru
+            ? 'Запомнил. Буду звать вас: $n.'
+            : 'Saved. I will call you $n.',
         intent: 'name',
+        forceAppend: true,
       );
     }
 
@@ -1632,6 +2148,51 @@ No code fences. Usually 2–5 short calm sentences.
       if (lower.contains(key)) return true;
     }
     return false;
+  }
+
+  /// Soft parse when user says "запиши задачу купить хлеб" without classic prefix.
+  ({String title, String assignee})? _softParseTask(
+    String input, {
+    required bool ru,
+  }) {
+    var text = input.trim();
+    text = text.replaceAll(
+      RegExp(
+        r'^(запиши|записать|сохрани|сохранить|добавь|добавить)\s+',
+        caseSensitive: false,
+      ),
+      '',
+    );
+    text = text.replaceAll(
+      RegExp(
+        r'\b(задачу|задача|задачи|task|в\s+папк[ауие]?\s+задач)\b',
+        caseSensitive: false,
+      ),
+      ' ',
+    );
+    text = text
+        .replaceAll(RegExp(r'\b(завтра|tomorrow)\b', caseSensitive: false), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (text.length < 2) {
+      text = ru ? 'дело' : 'task';
+    }
+    return (title: text, assignee: '__auto__');
+  }
+
+  String _vaultBrief({required bool ru}) {
+    final rems = reminders.open.length;
+    final t = tasks.open.length;
+    final bills = documents.all.where((d) => d.kind.name == 'bill').length;
+    final rx =
+        documents.all.where((d) => d.kind.name == 'prescription').length;
+    final other = documents.all.where((d) => d.kind.name == 'other').length;
+    if (ru) {
+      return 'Напоминания: $rems · Задачи: $t · Счета: $bills · '
+          'Рецепты: $rx · Прочие документы: $other';
+    }
+    return 'Reminders: $rems · Tasks: $t · Bills: $bills · '
+        'Prescriptions: $rx · Other docs: $other';
   }
 }
 

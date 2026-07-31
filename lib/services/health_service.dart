@@ -221,4 +221,39 @@ class HealthService {
       await _box.put('pendingMedConfirm', name);
     }
   }
+
+  /// Linked [ReminderItem.id] currently being nagged.
+  String? get pendingReminderId => _box.get('pendingReminderId') as String?;
+
+  Future<void> setPendingReminderId(String? id) async {
+    if (id == null || id.isEmpty) {
+      await _box.delete('pendingReminderId');
+    } else {
+      await _box.put('pendingReminderId', id);
+    }
+  }
+
+  Future<void> clearPendingMed() async {
+    await setPendingMedConfirm(null);
+    await setPendingReminderId(null);
+  }
+
+  /// Pulse / HR from speech or wearable bridge.
+  Future<Map<String, dynamic>?> recordPulse(
+    int bpm, {
+    required bool ru,
+    String source = 'voice',
+  }) async {
+    if (bpm < 30 || bpm > 230) return null;
+    final entry = {
+      'id': _uuid.v4(),
+      'type': 'hr',
+      'bpm': bpm,
+      'source': source,
+      'label': ru ? 'Пульс $bpm' : 'HR $bpm',
+      'at': DateTime.now().toIso8601String(),
+    };
+    await _saveVital(entry);
+    return entry;
+  }
 }

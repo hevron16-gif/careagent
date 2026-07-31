@@ -49,6 +49,10 @@ class TaskService {
     return task;
   }
 
+  Future<void> upsert(FamilyTask task) async {
+    await _box.put(task.id, task.toMap());
+  }
+
   Future<FamilyTask?> reassign(String id, String assignee) async {
     final raw = _box.get(id);
     if (raw == null) return null;

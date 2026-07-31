@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../l10n/app_strings.dart';
 import '../services/device_pairing_service.dart';
+import '../services/family_cloud_service.dart';
 import '../services/settings_service.dart';
 
 /// Multi-device pairing UI for household phones / tablets / caregivers.
@@ -11,10 +12,12 @@ class DevicesScreen extends StatefulWidget {
     super.key,
     required this.pairing,
     required this.settings,
+    this.familyCloud,
   });
 
   final DevicePairingService pairing;
   final SettingsService settings;
+  final FamilyCloudService? familyCloud;
 
   @override
   State<DevicesScreen> createState() => _DevicesScreenState();
@@ -45,10 +48,22 @@ class _DevicesScreenState extends State<DevicesScreen> {
     await widget.pairing.setLocalName(_nameCtrl.text);
     await widget.pairing.setLocalRole(_role);
     final code = await widget.pairing.createHousehold();
+    final cloud = widget.familyCloud;
+    var cloudOk = false;
+    if (cloud != null) {
+      cloudOk = await cloud.createOrJoinCloud(create: true);
+      cloud.startPolling();
+    }
     if (!mounted) return;
     setState(() {});
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('${s.householdCode}: $code')),
+      SnackBar(
+        content: Text(
+          cloudOk
+              ? '${s.householdCode}: $code · облако ✓'
+              : '${s.householdCode}: $code',
+        ),
+      ),
     );
   }
 
@@ -56,14 +71,22 @@ class _DevicesScreenState extends State<DevicesScreen> {
     await widget.pairing.setLocalName(_nameCtrl.text);
     await widget.pairing.setLocalRole(_role);
     final ok = await widget.pairing.joinHousehold(_codeCtrl.text);
+    final cloud = widget.familyCloud;
+    var cloudOk = false;
+    if (ok && cloud != null) {
+      cloudOk = await cloud.createOrJoinCloud(create: false);
+      cloud.startPolling();
+    }
     if (!mounted) return;
     setState(() {});
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          ok
-              ? '${s.connect}: ${widget.pairing.householdCode}'
-              : s.cancel,
+          !ok
+              ? s.cancel
+              : cloudOk
+                  ? '${s.connect}: ${widget.pairing.householdCode} · облако ✓'
+                  : '${s.connect}: ${widget.pairing.householdCode}',
         ),
       ),
     );

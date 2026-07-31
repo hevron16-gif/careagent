@@ -2,41 +2,61 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 
 /// API bases for Grok (xAI) and ElevenLabs.
 ///
-/// - **Android / iOS / desktop:** direct HTTPS (no CORS).
-/// - **Web local (localhost):** `http://127.0.0.1:8787` (tools/care_proxy.py).
-/// - **Web production (Netlify etc.):** public CORS proxy on Render.
+/// **Hosted (sellable) mode:** all clients talk to Netlify care-proxy;
+/// server injects XAI_API_KEY — end users do not paste keys.
+///
+/// **BYOK mode:** user supplies keys; Android may call xAI direct.
 class ApiConfig {
-  /// Override: `--dart-define=CARE_PROXY_URL=https://your-proxy.onrender.com`
+  /// Override proxy: `--dart-define=CARE_PROXY_URL=https://...`
   static const String proxyFromEnv = String.fromEnvironment(
     'CARE_PROXY_URL',
     defaultValue: '',
   );
 
-  /// Public CORS proxy (deploy tools/care_proxy.py to Render).
+  /// Force hosted product mode (default ON for store builds).
+  /// `--dart-define=CARE_HOSTED=true|false`
+  static const String hostedFlag = String.fromEnvironment(
+    'CARE_HOSTED',
+    defaultValue: 'true',
+  );
+
   static const String productionProxy =
-      'https://careagent-cors-proxy.onrender.com';
+      'https://avtodiagnostika-ai.netlify.app/care-proxy';
+
+  static bool get isHostedProduct {
+    final v = hostedFlag.trim().toLowerCase();
+    return v != 'false' && v != '0' && v != 'no';
+  }
 
   static String get proxyHost {
     if (proxyFromEnv.trim().isNotEmpty) {
       return proxyFromEnv.trim().replaceAll(RegExp(r'/$'), '');
     }
-    if (!kIsWeb) return 'http://127.0.0.1:8787';
-    try {
-      final host = Uri.base.host;
-      if (host == 'localhost' || host == '127.0.0.1') {
-        return 'http://127.0.0.1:8787';
-      }
-    } catch (_) {}
-    return productionProxy;
+    if (kIsWeb) {
+      try {
+        final host = Uri.base.host;
+        if (host == 'localhost' || host == '127.0.0.1') {
+          return 'http://127.0.0.1:8787';
+        }
+        if (host.contains('avtodiagnostika') || host.contains('netlify.app')) {
+          return '${Uri.base.origin}/care-proxy';
+        }
+      } catch (_) {}
+    }
+    // Mobile/desktop production: always public hosted proxy when product mode.
+    if (isHostedProduct) return productionProxy;
+    return 'http://127.0.0.1:8787';
   }
 
-  /// xAI Chat Completions base (…/v1)
+  /// Prefer proxy whenever hosted (including Android) so server keys work.
+  static bool get usesProxy => isHostedProduct || kIsWeb;
+
   static String get xaiBaseUrl =>
-      kIsWeb ? '$proxyHost/xai/v1' : 'https://api.x.ai/v1';
+      usesProxy ? '$proxyHost/xai/v1' : 'https://api.x.ai/v1';
 
-  /// ElevenLabs API base (…/v1)
   static String get elevenBaseUrl =>
-      kIsWeb ? '$proxyHost/eleven/v1' : 'https://api.elevenlabs.io/v1';
+      usesProxy ? '$proxyHost/eleven/v1' : 'https://api.elevenlabs.io/v1';
 
-  static bool get usesProxy => kIsWeb;
+  /// Sent when user has no personal key (server fills real key).
+  static const String hostedBearer = 'HOSTED';
 }
